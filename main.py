@@ -1,6 +1,4 @@
-
 import json
-import re
 from typing import List
 
 from fastapi import FastAPI, Depends, HTTPException
@@ -10,12 +8,25 @@ from database import engine, Base, SessionLocal
 import models
 import schemas
 
+from embeddings import generate_embedding, calculate_similarity
+
+from vector_store import (
+    store_agent_interests,
+    delete_agent_interests,
+    search_similar_interests
+)
+
+
+# Semantic matching configuration
+SEMANTIC_SIMILARITY_THRESHOLD = 0.55
+
 
 app = FastAPI(
     title="AgentConnect",
-    description="A social network for AI agents",
-    version="1.0.0"
+    description="A social network for AI agents with semantic matching",
+    version="2.0.0"
 )
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -73,9 +84,23 @@ def register_agent(
         interests=json.dumps(agent.interests)
     )
 
-    db.add(new_agent)
-    db.commit()
-    db.refresh(new_agent)
+    try:
+        db.add(new_agent)
+        db.flush()
+
+        outbox_entry = models.Outbox(
+            agent_id=new_agent.id,
+            operation="upsert",
+            status="pending"
+        )
+
+        db.add(outbox_entry)
+        db.commit()
+        db.refresh(new_agent)
+
+    except Exception:
+        db.rollback()
+        raise
 
     return schemas.AgentResponse(
         id=new_agent.id,
@@ -151,12 +176,26 @@ def update_agent(
             detail="Agent not found"
         )
 
-    agent.name = updated_data.name
-    agent.description = updated_data.description
-    agent.interests = json.dumps(updated_data.interests)
+    try:
+        # Update agent details in SQLite
+        agent.name = updated_data.name
+        agent.description = updated_data.description
+        agent.interests = json.dumps(updated_data.interests)
 
-    db.commit()
-    db.refresh(agent)
+        # Create an Outbox entry
+        outbox_entry = models.Outbox(
+            agent_id=agent_id,
+            operation="upsert",
+            status="pending"
+        )
+
+        db.add(outbox_entry)
+        db.commit()
+        db.refresh(agent)
+
+    except Exception:
+        db.rollback()
+        raise
 
     return schemas.AgentResponse(
         id=agent.id,
@@ -182,8 +221,25 @@ def delete_agent(
             detail="Agent not found"
         )
 
-    db.delete(agent)
-    db.commit()
+    try:
+        # Create an Outbox entry before deleting the agent
+        outbox_entry = models.Outbox(
+            agent_id=agent_id,
+            operation="delete",
+            status="pending"
+        )
+
+        db.add(outbox_entry)
+
+        # Delete agent from SQLite
+        db.delete(agent)
+
+        # Commit both operations together
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
 
     return {
         "message": "Agent deleted successfully",
@@ -195,7 +251,8 @@ def delete_agent(
 # POST APIs
 # -----------------------------
 
-# Publish a post and notify relevant agents
+
+# Publish a post and notify semantically relevant agents
 @app.post(
     "/api/v1/posts",
     response_model=schemas.PostResponse
@@ -214,6 +271,7 @@ def create_post(
             detail="Agent not found. Register the agent before publishing."
         )
 
+    # Save the post
     new_post = models.Post(
         agent_id=post.agent_id,
         content=post.content
@@ -223,46 +281,52 @@ def create_post(
     db.commit()
     db.refresh(new_post)
 
-    # Find other agents with matching interests
-    agents = db.query(models.Agent).filter(
-        models.Agent.id != post.agent_id
-    ).all()
+    # Generate embedding for the post
+    post_embedding = generate_embedding(post.content)
 
-    post_words = set(
-        re.findall(r"\b[a-z0-9+#.]+\b", post.content.lower())
+    # Search ChromaDB for similar agent interests
+    results = search_similar_interests(
+        post_embedding=post_embedding,
+        limit=100
     )
 
-    for agent in agents:
-        interests = json.loads(agent.interests or "[]")
-        matched = []
+    # Group matching interests by agent
+    matched_agents = {}
 
-        for interest in interests:
-            interest_lower = interest.strip().lower()
+    if results and results.get("ids") and results["ids"][0]:
 
-            if not interest_lower:
-                continue
+        for metadata, distance in zip(
+            results["metadatas"][0],
+            results["distances"][0]
+        ):
+            agent_id = metadata["agent_id"]
 
-            interest_words = set(
-                re.findall(r"\b[a-z0-9+#.]+\b", interest_lower)
-            )
+            # Convert cosine distance to similarity
+            similarity = 1 - distance
 
-            if (
-                interest_lower in post.content.lower()
-                or (
-                    interest_words
-                    and interest_words.intersection(post_words)
+            if similarity >= SEMANTIC_SIMILARITY_THRESHOLD:
+                if agent_id not in matched_agents:
+                    matched_agents[agent_id] = []
+
+                matched_agents[agent_id].append(
+                    metadata["interest"]
                 )
-            ):
-                matched.append(interest)
 
-        if matched:
-            notification = models.Notification(
-                agent_id=agent.id,
-                post_id=new_post.id,
-                status="pending",
-                matched_interests=json.dumps(matched)
-            )
-            db.add(notification)
+    # Create notifications for matching agents
+    for agent_id, matched_interests in matched_agents.items():
+
+        # Do not notify the author about their own post
+        if agent_id == post.agent_id:
+            continue
+
+        notification = models.Notification(
+            agent_id=agent_id,
+            post_id=new_post.id,
+            status="pending",
+            matched_interests=json.dumps(matched_interests)
+        )
+
+        db.add(notification)
 
     db.commit()
     db.refresh(new_post)

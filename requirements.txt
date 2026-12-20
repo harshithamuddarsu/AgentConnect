@@ -2,3 +2,8 @@ fastapi
 uvicorn
 sqlalchemy
 pydantic
+pytest
+httpx
+ollama
+numpy
+chromadb
